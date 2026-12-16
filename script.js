@@ -1,7 +1,9 @@
-import { getAirQuality, getCoordinates, getWeather, reverseGeocode } from './modules/api.js';
+import { setupMap } from './modules/map.js';
+import { saveCard, toggleAlerts } from './modules/features.js';
+import { getAirQuality, getCoordinates, getWeather } from './modules/api.js';
 import { RAINY_CODES, SNOWY_CODES, STORM_CODES, WEATHER_CODE_MAP } from './modules/constants.js';
 import { cityKey, describeAqi, describeUv, distance, formatDay, formatDirection, formatHour, placeLabel, speed, temp } from './modules/formatters.js';
-import { answerQuestion, buildAdvice, buildAlerts, buildBestTime, buildDayPlan, formatBestTimeText, getCurrentHourIndex, parseNaturalQuery } from './modules/rules.js';
+import { summary, remainingRain, answerQuestion, buildAdvice, buildAlerts, buildBestTime, buildDayPlan, formatBestTimeText, getCurrentHourIndex, parseNaturalQuery, queryCity } from './modules/rules.js';
 import { getForecastCache, readJson, saveCity, setForecastCache, writeJson } from './modules/storage.js';
 
 const $ = (id) => document.getElementById(id);
@@ -16,7 +18,7 @@ const els = {
 };
 
 const state = {
-  selectedSuggestion: null,
+  suggestController: null,
   suggestTimer: null,
   activeSuggestionIndex: -1,
   requestController: null,
@@ -27,7 +29,6 @@ const state = {
   weather: null,
   airQuality: null,
   chartRange: '24h',
-  lastAssistantIntent: 'weather',
 };
 
 function setStatus(message, kind = 'info') {
@@ -37,10 +38,11 @@ function setStatus(message, kind = 'info') {
 
 function setLoading(isLoading) {
   els.searchBtn.disabled = isLoading;
+  $('refreshBtn').disabled = isLoading;
   els.geoBtn.disabled = isLoading;
   els.voiceBtn.disabled = isLoading;
   els.searchBtn.textContent = isLoading ? 'Загрузка…' : 'Показать погоду';
-  if (isLoading && !state.weather) els.status.innerHTML = $('skeletonTemplate').innerHTML;
+  els.weatherCard.setAttribute('aria-busy', String(isLoading));
 }
 
 function setWeatherTheme(code) {
@@ -53,30 +55,40 @@ function setWeatherTheme(code) {
 }
 
 function updateUnitButtons() {
+  els.metricBtn.setAttribute('aria-pressed', String(state.unitSystem === 'metric'));
+  els.imperialBtn.setAttribute('aria-pressed', String(state.unitSystem === 'imperial'));
   els.metricBtn.classList.toggle('active', state.unitSystem === 'metric');
   els.imperialBtn.classList.toggle('active', state.unitSystem === 'imperial');
 }
 
 function renderCityChips() {
-  const render = (el, cities, emptyText) => {
-    el.innerHTML = '';
-    if (!cities.length) { el.innerHTML = `<span class="hint">${emptyText}</span>`; return; }
+  const render = (el, cities) => {
+    el.replaceChildren();
+    el.parentElement.hidden = cities.length === 0;
     cities.forEach((city) => {
       const chip = document.createElement('button');
       chip.type = 'button';
       chip.className = 'chip';
       chip.textContent = city.name;
       chip.title = placeLabel(city);
-      chip.addEventListener('click', () => { state.selectedSuggestion = city; els.cityInput.value = placeLabel(city); handleSearch(); });
+      chip.addEventListener('click', () => handleSearch(city));
       el.appendChild(chip);
     });
   };
-  render(els.recentCities, state.recentCities, 'пока пусто');
-  render(els.favoriteCities, state.favoriteCities, 'пока пусто');
+  render(els.recentCities, state.recentCities);
+  render(els.favoriteCities, state.favoriteCities);
+  $('examples').hidden = state.recentCities.length > 0;
+}
+
+function closeSuggestions() {
+  clearTimeout(state.suggestTimer);
+  state.suggestController?.abort();
+  renderSuggestions([]);
 }
 
 function renderSuggestions(cities) {
-  els.suggestions.innerHTML = '';
+  els.suggestions.replaceChildren();
+  els.cityInput.removeAttribute('aria-activedescendant');
   state.activeSuggestionIndex = -1;
   els.cityInput.setAttribute('aria-expanded', cities.length ? 'true' : 'false');
   if (!cities.length) { els.suggestions.classList.add('hidden'); return; }
@@ -88,40 +100,35 @@ function renderSuggestions(cities) {
     item.setAttribute('aria-selected', 'false');
     item.textContent = placeLabel(city);
     item.addEventListener('mousedown', (event) => event.preventDefault());
-    item.addEventListener('click', () => selectSuggestion(city, item.textContent));
+    item.addEventListener('click', () => handleSearch(city));
     els.suggestions.appendChild(item);
   });
   els.suggestions.classList.remove('hidden');
 }
 
-function selectSuggestion(city, label) {
-  state.selectedSuggestion = city;
-  els.cityInput.value = label;
-  els.suggestions.classList.add('hidden');
-  els.cityInput.setAttribute('aria-expanded', 'false');
-  handleSearch();
-}
-
 function moveSuggestion(delta) {
   const items = [...els.suggestions.querySelectorAll('.suggestion-item')];
   if (!items.length || els.suggestions.classList.contains('hidden')) return;
+  if (state.activeSuggestionIndex < 0 && delta < 0) state.activeSuggestionIndex = 0;
   state.activeSuggestionIndex = (state.activeSuggestionIndex + delta + items.length) % items.length;
   items.forEach((item, index) => {
     const active = index === state.activeSuggestionIndex;
     item.classList.toggle('active', active);
     item.setAttribute('aria-selected', active ? 'true' : 'false');
   });
+  items[state.activeSuggestionIndex].scrollIntoView({ block: 'nearest' });
   els.cityInput.setAttribute('aria-activedescendant', items[state.activeSuggestionIndex].id);
 }
 
-async function loadForecast(place, signal) {
+async function loadForecast(place, signal, refresh = false) {
   const cached = getForecastCache(place);
-  if (cached) return { ...cached, fromCache: true };
+  if (cached && !refresh) return { ...cached, fromCache: true };
   const [weather, airQuality] = await Promise.all([
     getWeather(place.latitude, place.longitude, signal),
     getAirQuality(place.latitude, place.longitude, signal).catch(() => null),
   ]);
-  setForecastCache(place, weather, airQuality);
+  signal?.throwIfAborted();
+  if (!place.transient) setForecastCache(place, weather, airQuality);
   return { weather, airQuality, fromCache: false };
 }
 
@@ -131,6 +138,7 @@ function currentSnapshot() {
   const [description] = WEATHER_CODE_MAP[state.weather.current.weather_code] || ['Неизвестно', '❔'];
   return {
     weather: state.weather,
+    units: state.unitSystem,
     currentUv,
     description,
     temperatureText: temp(state.weather.current.temperature_2m, state.unitSystem),
@@ -139,39 +147,16 @@ function currentSnapshot() {
   };
 }
 
-function renderAlerts(currentUv) {
-  const alerts = buildAlerts(state.weather.current, currentUv, state.weather.daily, state.airQuality);
+function renderAlerts(currentUv, daily) {
+  const alerts = buildAlerts(state.weather.current, currentUv, daily, state.airQuality);
   els.alerts.innerHTML = alerts.map(([type, text]) => `<div class="alert ${type === 'danger' ? 'danger' : ''}">${text}</div>`).join('');
   els.alerts.classList.toggle('hidden', !alerts.length);
 }
-function selectSuggestion(city, label) { selectedSuggestion = city; cityInput.value = label; suggestionsEl.classList.add('hidden'); cityInput.setAttribute('aria-expanded', 'false'); handleSearch(); }
-function moveSuggestion(delta) {
-  const items = [...suggestionsEl.querySelectorAll('.suggestion-item')];
-  if (!items.length || suggestionsEl.classList.contains('hidden')) return;
-  activeSuggestionIndex = (activeSuggestionIndex + delta + items.length) % items.length;
-  items.forEach((item, index) => item.classList.toggle('active', index === activeSuggestionIndex));
-  cityInput.setAttribute('aria-activedescendant', items[activeSuggestionIndex].id);
-}
 
-function buildAlerts(current, currentUv, daily) {
-  const alerts = [];
-  if (stormCodes.includes(current.weather_code)) alerts.push(['danger', '⛈️ Возможна гроза — лучше перенести прогулку и держаться подальше от открытых площадок.']);
-  if (current.wind_speed_10m >= 35) alerts.push(['danger', '🌬️ Сильный ветер — будьте осторожны рядом с деревьями и временными конструкциями.']);
-  if (current.temperature_2m >= 30) alerts.push(['danger', '🔥 Жара — пейте воду и избегайте перегрева.']);
-  if (current.temperature_2m <= -10) alerts.push(['danger', '🥶 Сильный мороз — утеплитесь и сократите время на улице.']);
-  if ((daily.precipitation_probability_max?.[0] ?? 0) >= 60) alerts.push(['warn', '☔ Высокий шанс осадков — зонт точно пригодится.']);
-  if (currentUv >= 6) alerts.push(['warn', '☀️ Высокий UV — используйте SPF, очки и головной убор.']);
-  alertsEl.innerHTML = alerts.map(([type, text]) => `<div class="alert ${type === 'danger' ? 'danger' : ''}">${text}</div>`).join('');
-  alertsEl.classList.toggle('hidden', !alerts.length);
-}
-
-function setWeatherTheme(code) {
-  document.body.className = '';
-  if (stormCodes.includes(code)) document.body.classList.add('theme-storm');
-  else if (snowyCodes.includes(code)) document.body.classList.add('theme-snow');
-  else if (rainyCodes.includes(code)) document.body.classList.add('theme-rain');
-  else if ([2, 3, 45, 48].includes(code)) document.body.classList.add('theme-cloudy');
-  else document.body.classList.add('theme-clear');
+// For clear nights the standard WMO day icon would otherwise show a sun.
+function condition(code, daylight = 1) {
+  const [description, icon] = WEATHER_CODE_MAP[code] || ['Нет данных', '—'];
+  return [description, daylight === 0 && code <= 2 ? '🌙' : icon];
 }
 
 function renderHourly() {
@@ -179,7 +164,7 @@ function renderHourly() {
   const { time, temperature_2m, weather_code, precipitation_probability, uv_index } = state.weather.hourly;
   const startIndex = getCurrentHourIndex(state.weather);
   for (let i = startIndex; i < Math.min(startIndex + 8, time.length); i += 1) {
-    const [, icon] = WEATHER_CODE_MAP[weather_code[i]] || ['—', '❔'];
+    const [, icon] = condition(weather_code[i], state.weather.hourly.is_day?.[i]);
     const item = document.createElement('div');
     item.className = 'hourly-item';
     item.innerHTML = `<strong>${formatHour(time[i])}</strong><div>${icon} ${temp(temperature_2m[i], state.unitSystem)}</div><small>Осадки: ${precipitation_probability[i] ?? 0}%</small><small>UV: ${(uv_index[i] ?? 0).toFixed(1)}</small>`;
@@ -216,7 +201,7 @@ function renderChart() {
     const start = getCurrentHourIndex(state.weather);
     temps = state.weather.hourly.temperature_2m.slice(start, start + 24);
     rains = state.weather.hourly.precipitation_probability.slice(start, start + 24).map((value) => value ?? 0);
-    labels = state.weather.hourly.time.slice(start, start + 24).map((time) => new Date(time).toLocaleTimeString('ru-RU', { hour: '2-digit' }));
+    labels = state.weather.hourly.time.slice(start, start + 24).map((time) => time.slice(11, 13));
   }
   const min = Math.min(...temps);
   const max = Math.max(...temps);
@@ -234,10 +219,12 @@ function renderDayPlan() {
 
 function renderAdviceAndBestTime() {
   const currentUv = state.weather.hourly.uv_index[getCurrentHourIndex(state.weather)] ?? 0;
-  els.weatherAdvice.textContent = buildAdvice(state.weather.current, currentUv, state.weather.daily, els.contextSelect.value, state.airQuality);
+  const daily = { precipitation_probability_max: [remainingRain(state.weather)] };
+  els.weatherAdvice.textContent = buildAdvice(state.weather.current, currentUv, daily, els.contextSelect.value, state.airQuality);
   const best = buildBestTime(state.weather);
   els.bestTime.textContent = formatBestTimeText(best, temp(best.t, state.unitSystem));
-  renderAlerts(currentUv);
+  renderAlerts(currentUv, daily);
+  $('summary').textContent = summary(state.weather, state.unitSystem);
 }
 
 function updateFavoriteButton() {
@@ -249,7 +236,10 @@ function updateFavoriteButton() {
 
 function renderWeather() {
   const c = state.weather.current;
-  const [desc, icon] = WEATHER_CODE_MAP[c.weather_code] || ['Неизвестно', '❔'];
+  const { daily } = state.weather;
+  const daylight = c.is_day ?? Number(c.time >= daily.sunrise[0] && c.time < daily.sunset[0]);
+  const [desc, icon] = condition(c.weather_code, daylight);
+  $('localTime').textContent = formatDay(c.time.slice(0, 10)) + ' · ' + formatHour(c.time) + ' по местному времени';
   const currentUv = state.weather.hourly.uv_index[getCurrentHourIndex(state.weather)] ?? 0;
   els.cityName.textContent = `${state.place.name}${state.place.country ? `, ${state.place.country}` : ''}`;
   els.weatherDescription.textContent = desc;
@@ -273,56 +263,84 @@ function renderWeather() {
   renderHourly();
   renderWeekly();
   setWeatherTheme(c.weather_code);
+  document.body.dataset.light = daylight ? 'day' : 'night';
+  setupMap(state.place, state.unitSystem, state.weather);
+  document.body.classList.add('has-forecast');
   updateFavoriteButton();
   els.weatherCard.classList.remove('hidden');
 }
 
-async function handleSearch() {
-  const raw = els.cityInput.value.trim();
-  if (!raw && !state.selectedSuggestion) { setStatus('Введите название города.', 'error'); return; }
+function beginRequest() {
+  closeSuggestions();
   state.requestController?.abort();
   state.requestController = new AbortController();
   setLoading(true);
-  setStatus('Загружаем данные о погоде...');
+  return state.requestController.signal;
+}
+
+async function findCity(query, signal, inflected) {
+  const [city] = await getCoordinates(query, 1, signal);
+  if (!inflected || !/е$/i.test(query) || city?.name.toLowerCase() === query.toLowerCase()) return city;
+  // A fuzzy search for «Москве» may return Москверо. Prefer a matching base form.
+  const stem = query.slice(0, -1).toLowerCase();
+  const candidates = await getCoordinates(stem, 6, signal);
+  return candidates.find(item => [stem, stem + 'а'].includes(item.name.toLowerCase())) || city;
+}
+
+async function handleSearch(selected = null, { refresh = false, question = '' } = {}) {
+  const raw = question || (selected ? '' : els.cityInput.value.trim());
+  if (!raw && !selected) { setStatus('Введите название города.', 'error'); return; }
+  const signal = beginRequest();
+  setStatus('Загружаем прогноз…');
   try {
     const parsed = parseNaturalQuery(raw);
-    state.lastAssistantIntent = parsed.intent;
-    const place = state.selectedSuggestion || (await getCoordinates(parsed.city, 1, state.requestController.signal))[0];
-    if (!place) throw new Error('Город не найден. Попробуйте уточнить название или выбрать вариант из подсказок.');
-    const { weather, airQuality, fromCache, savedAt } = await loadForecast(place, state.requestController.signal);
+    const samePlace = state.place?.name === parsed.city && !question;
+    const place = selected || (samePlace ? state.place : await findCity(parsed.city, signal, queryCity(raw)));
+    signal.throwIfAborted();
+    if (!place) throw new Error('Город не найден. Уточни название или выбери вариант из подсказок.');
+    const { weather, airQuality, fromCache, savedAt } = await loadForecast(place, signal, refresh);
+    signal.throwIfAborted();
     state.place = place;
     state.weather = weather;
     state.airQuality = airQuality;
+    els.cityInput.value = place.name;
     renderWeather();
-    state.recentCities = saveCity(state.recentCities, 'weatherPulseRecent', place);
-    renderCityChips();
-    if (parsed.intent !== 'weather') addChatMessage(answerQuestion(raw, currentSnapshot()), 'bot');
-    setStatus(fromCache ? `Показан кэшированный прогноз от ${new Date(savedAt).toLocaleString('ru-RU')}` : `Обновлено: ${new Date().toLocaleString('ru-RU')}`);
-    state.selectedSuggestion = null;
+    if (!place.transient) {
+      state.recentCities = saveCity(state.recentCities, 'weatherPulseRecent', place);
+      renderCityChips();
+    }
+    const cacheNote = fromCache ? 'Сохранённый прогноз от ' + new Date(savedAt).toLocaleString('ru-RU') : '';
+    if (question || parsed.intent !== 'weather' || /завтра|на выходных|в выходные|на неделю/i.test(raw)) {
+      const answer = place.name + ' · ' + answerQuestion(raw, currentSnapshot());
+      addChatMessage(answer);
+      setStatus([answer, cacheNote].filter(Boolean).join('\n'));
+    } else {
+      setStatus(cacheNote);
+    }
   } catch (error) {
-    if (error.name !== 'AbortError') setStatus(error.message || 'Что-то пошло не так. Попробуйте ещё раз.', 'error');
+    if (signal.aborted) return;
+    const message = error instanceof TypeError ? 'Не удалось получить прогноз. Проверь подключение к интернету.' : error.message;
+    setStatus(message, 'error');
+    if (question) addChatMessage(message);
   } finally {
-    setLoading(false);
+    if (!signal.aborted) setLoading(false);
   }
 }
 
 function handleGeolocation() {
-  if (!navigator.geolocation) { setStatus('Геолокация не поддерживается вашим браузером.', 'error'); return; }
-  setLoading(true);
-  setStatus('Определяем ваше местоположение...');
-  navigator.geolocation.getCurrentPosition(async (position) => {
-    try {
-      const city = await reverseGeocode(position.coords.latitude, position.coords.longitude);
-      if (!city?.name) throw new Error('Не удалось найти ближайший город.');
-      state.selectedSuggestion = city;
-      els.cityInput.value = placeLabel(city);
-      await handleSearch();
-    } catch (error) {
-      setStatus(error.message, 'error');
-      setLoading(false);
-    }
+  if (!navigator.geolocation) { setStatus('Геолокация не поддерживается браузером.', 'error'); return; }
+  const signal = beginRequest();
+  setStatus('Определяем местоположение…');
+  navigator.geolocation.getCurrentPosition(({ coords }) => {
+    if (signal.aborted) return;
+    // Open-Meteo accepts coordinates directly. Avoid retaining a device location in history.
+    handleSearch({
+      name: 'Моё место', transient: true,
+      latitude: Number(coords.latitude.toFixed(2)), longitude: Number(coords.longitude.toFixed(2)),
+    });
   }, () => {
-    setStatus('Доступ к геолокации не получен. Введите город вручную.', 'error');
+    if (signal.aborted) return;
+    setStatus('Доступ к геолокации не получен. Введи город вручную.', 'error');
     setLoading(false);
   }, { enableHighAccuracy: false, timeout: 8000, maximumAge: 300000 });
 }
@@ -341,31 +359,49 @@ async function compareFavorites() {
   els.compareList.innerHTML = '<span class="hint">Сравниваем...</span>';
   const rows = await Promise.all(cities.map(async (city) => {
     const { weather } = await loadForecast(city).catch(() => ({}));
-    if (!weather) return `<article><strong>${city.name}</strong><span>нет данных</span></article>`;
-    const [desc, icon] = WEATHER_CODE_MAP[weather.current.weather_code] || ['—', '❔'];
-    return `<article><strong>${city.name}</strong><span>${icon} ${temp(weather.current.temperature_2m, state.unitSystem)}</span><small>${desc} · ☔ ${weather.daily.precipitation_probability_max?.[0] ?? 0}%</small></article>`;
+    const article = document.createElement('article');
+    const name = document.createElement('strong');
+    name.textContent = city.name;
+    article.append(name);
+    if (!weather) article.append('Нет данных');
+    else {
+      const [desc, icon] = condition(weather.current.weather_code, weather.current.is_day);
+      const detail = document.createElement('small');
+      detail.textContent = desc + ' · осадки ' + remainingRain(weather) + '%';
+      article.append(icon + ' ' + temp(weather.current.temperature_2m, state.unitSystem), detail);
+    }
+    return article;
   }));
-  els.compareList.innerHTML = rows.join('');
+  els.compareList.replaceChildren(...rows);
 }
 
 async function shareForecast() {
   if (!state.weather) { setStatus('Сначала выберите город.', 'error'); return; }
-  const text = `WeatherPulse — ${els.cityName.textContent}\n${els.weatherDescription.textContent}, ${els.temperature.textContent}, ${els.feelsLike.textContent}.\n${els.weatherAdvice.textContent}`;
-  if (navigator.share) await navigator.share({ title: 'WeatherPulse', text });
-  else {
-    await navigator.clipboard.writeText(text);
-    setStatus('Прогноз скопирован в буфер обмена.');
+  const text = ['WeatherPulse · ' + els.cityName.textContent, $('localTime').textContent,
+    els.weatherDescription.textContent + ', ' + els.temperature.textContent, $('summary').textContent,
+    els.weatherAdvice.textContent].join('\n');
+  try {
+    if (navigator.share) await navigator.share({ title: 'WeatherPulse', text });
+    else {
+      await navigator.clipboard.writeText(text);
+      setStatus('Прогноз скопирован.');
+    }
+  } catch (error) {
+    if (error.name !== 'AbortError') setStatus('Не удалось поделиться. Можно скачать карточку в PNG.', 'error');
   }
 }
 
 async function enableNotifications() {
-  if (!('Notification' in window)) { setStatus('Уведомления не поддерживаются этим браузером.', 'error'); return; }
-  const permission = await Notification.requestPermission();
-  if (permission !== 'granted') { setStatus('Уведомления не разрешены.', 'error'); return; }
-  const alertText = els.alerts.textContent || els.weatherAdvice.textContent || 'Прогноз WeatherPulse обновлён.';
-  new Notification('WeatherPulse', { body: alertText.slice(0, 160), icon: 'icon.svg' });
-  setStatus('Тестовое уведомление отправлено.');
+  els.notifyBtn.disabled = true;
+  try {
+    await toggleAlerts(state.place);
+  } catch {
+    $('subscription').textContent = 'Не удалось изменить уведомления. Проверь разрешения браузера.';
+  } finally {
+    els.notifyBtn.disabled = false;
+  }
 }
+$('png').onclick = () => saveCard(state.weather.current.time);
 
 function startVoiceInput() {
   const Recognition = window.SpeechRecognition || window.webkitSpeechRecognition;
@@ -380,30 +416,55 @@ function startVoiceInput() {
 }
 
 els.cityInput.addEventListener('input', () => {
-  state.selectedSuggestion = null;
-  clearTimeout(state.suggestTimer);
+  if (els.searchBtn.disabled) {
+    state.requestController?.abort();
+    setLoading(false);
+    setStatus('');
+  }
+  closeSuggestions();
   const q = els.cityInput.value.trim();
-  if (q.length < 2) { els.suggestions.classList.add('hidden'); els.cityInput.setAttribute('aria-expanded', 'false'); return; }
+  if (q.length < 2) return;
   state.suggestTimer = setTimeout(async () => {
-    try { renderSuggestions(await getCoordinates(q, 6)); } catch { els.suggestions.classList.add('hidden'); }
+    state.suggestController = new AbortController();
+    const { signal } = state.suggestController;
+    try {
+      const cities = await getCoordinates(q, 6, signal);
+      if (!signal.aborted && document.activeElement === els.cityInput) renderSuggestions(cities);
+    } catch {
+      if (!signal.aborted) renderSuggestions([]);
+    }
   }, 250);
 });
-els.cityInput.addEventListener('blur', () => setTimeout(() => { els.suggestions.classList.add('hidden'); els.cityInput.setAttribute('aria-expanded', 'false'); }, 120));
-els.cityInput.addEventListener('focus', () => { if (els.suggestions.children.length) { els.suggestions.classList.remove('hidden'); els.cityInput.setAttribute('aria-expanded', 'true'); } });
+els.cityInput.addEventListener('blur', () => {
+  setTimeout(() => { if (document.activeElement !== els.cityInput) closeSuggestions(); }, 150);
+});
 els.cityInput.addEventListener('keydown', (e) => {
   if (e.key === 'ArrowDown') { e.preventDefault(); moveSuggestion(1); }
   else if (e.key === 'ArrowUp') { e.preventDefault(); moveSuggestion(-1); }
-  else if (e.key === 'Escape') { els.suggestions.classList.add('hidden'); els.cityInput.setAttribute('aria-expanded', 'false'); }
+  else if (e.key === 'Escape') closeSuggestions();
   else if (e.key === 'Enter') {
     const active = els.suggestions.querySelector('.suggestion-item.active');
     if (active) { e.preventDefault(); active.click(); } else handleSearch();
   }
 });
-els.searchBtn.addEventListener('click', handleSearch);
+els.searchBtn.addEventListener('click', () => handleSearch());
+$('refreshBtn').onclick = () => handleSearch(state.place, { refresh: true });
+$('examples').addEventListener('click', event => {
+  if (event.target.tagName !== 'BUTTON') return;
+  els.cityInput.value = event.target.textContent;
+  handleSearch();
+});
 els.geoBtn.addEventListener('click', handleGeolocation);
 els.voiceBtn.addEventListener('click', startVoiceInput);
-els.metricBtn.addEventListener('click', () => { state.unitSystem = 'metric'; localStorage.setItem('weatherPulseUnits', state.unitSystem); updateUnitButtons(); if (state.weather) renderWeather(); });
-els.imperialBtn.addEventListener('click', () => { state.unitSystem = 'imperial'; localStorage.setItem('weatherPulseUnits', state.unitSystem); updateUnitButtons(); if (state.weather) renderWeather(); });
+function changeUnits(units) {
+  state.unitSystem = units;
+  localStorage.setItem('weatherPulseUnits', units);
+  updateUnitButtons();
+  if (state.weather) renderWeather();
+  if (els.compareList.childElementCount) compareFavorites();
+}
+els.metricBtn.addEventListener('click', () => changeUnits('metric'));
+els.imperialBtn.addEventListener('click', () => changeUnits('imperial'));
 els.contextSelect.addEventListener('change', () => { if (state.weather) renderAdviceAndBestTime(); });
 els.chart24Btn.addEventListener('click', () => { state.chartRange = '24h'; els.chart24Btn.classList.add('active'); els.chart7Btn.classList.remove('active'); if (state.weather) renderChart(); });
 els.chart7Btn.addEventListener('click', () => { state.chartRange = '7d'; els.chart7Btn.classList.add('active'); els.chart24Btn.classList.remove('active'); if (state.weather) renderChart(); });
@@ -413,6 +474,7 @@ els.favoriteBtn.addEventListener('click', () => {
   state.favoriteCities = exists ? state.favoriteCities.filter((city) => cityKey(city) !== cityKey(state.place)) : saveCity(state.favoriteCities, 'weatherPulseFavorites', state.place, 8);
   writeJson('weatherPulseFavorites', state.favoriteCities);
   renderCityChips();
+  els.compareList.replaceChildren();
   updateFavoriteButton();
 });
 els.compareBtn.addEventListener('click', compareFavorites);
@@ -422,7 +484,8 @@ els.chatBtn.addEventListener('click', () => {
   const question = els.chatInput.value.trim();
   if (!question) return;
   addChatMessage(question, 'user');
-  addChatMessage(answerQuestion(question, currentSnapshot()), 'bot');
+  if (queryCity(question)) handleSearch(null, { question });
+  else addChatMessage(answerQuestion(question, currentSnapshot()), 'bot');
   els.chatInput.value = '';
 });
 els.chatInput.addEventListener('keydown', (e) => { if (e.key === 'Enter') els.chatBtn.click(); });
@@ -430,4 +493,6 @@ els.chatInput.addEventListener('keydown', (e) => { if (e.key === 'Enter') els.ch
 updateUnitButtons();
 renderCityChips();
 addChatMessage('Привет! Можно написать обычный запрос: «Будет ли дождь завтра в Сочи?» или выбрать город и спросить про одежду, прогулку, UV и зонт.');
+const lastCity = state.recentCities[0];
+if (lastCity && getForecastCache(lastCity)) handleSearch(lastCity);
 if ('serviceWorker' in navigator) navigator.serviceWorker.register('sw.js').catch(() => {});

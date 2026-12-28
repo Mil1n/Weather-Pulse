@@ -3,79 +3,46 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { runInNewContext } from 'node:vm';
 
-test('background checks skip calm weather and alert at most once per local day', async () => {
+function worker() {
   const events = {};
-  const messages = [];
-  let saved = JSON.stringify({ name: 'Берлин', latitude: 52, longitude: 13 });
-  const store = {
-    match: () => new Response(saved),
-    put: async (_, response) => { saved = await response.text(); }
-  };
-  const hourly = { time: ['2026-01-01T13:00'], precipitation_probability: [10], wind_speed_10m: [15] };
+  const actions = [];
+  const scope = 'https://example.test/weather/';
   runInNewContext(readFileSync(new URL('../sw.js', import.meta.url), 'utf8'), {
-    Response, URLSearchParams, Notification: { permission: 'granted' },
+    URL,
     self: {
       addEventListener: (type, cb) => { events[type] = cb; },
-      registration: { showNotification: (_, message) => messages.push(message.body) }
+      location: { origin: 'https://example.test' },
+      registration: { scope, periodicSync: { unregister: async tag => actions.push(['unregister', tag]) } },
+      clients: { claim: async () => actions.push(['claim']) }
     },
-    caches: { open: () => store },
-    fetch: () => Response.json({ hourly })
+    caches: {
+      keys: async () => ['weather-pulse:' + scope + ':v8', 'weather-pulse:' + scope + ':v9', 'pulse-settings', 'other-project'],
+      delete: async key => actions.push(['delete', key]),
+      match: () => assert.fail('Unexpected cache lookup')
+    },
+    fetch: () => assert.fail('Unexpected network request')
   });
-  async function check() {
-    let task;
-    events.periodicsync({ tag: 'weather-alerts', waitUntil: promise => { task = promise; } });
-    await task;
-  }
-  await check();
-  assert.equal(messages.length, 0);
-  hourly.precipitation_probability = [70];
-  await check();
-  await check();
-  assert.equal(messages.length, 1);
-  assert.match(messages[0], /70%/);
-  hourly.time = ['2026-01-02T00:00'];
-  hourly.precipitation_probability = [null];
-  hourly.wind_speed_10m = [40];
-  await check();
-  assert.equal(messages.length, 2);
-  assert.match(messages[1], /40 км/);
-  assert.doesNotMatch(messages[1], /осадков/);
+  return { events, actions, scope };
+}
+
+test('migration removes the legacy location subscription and cancels periodic checks without reading its contents', async () => {
+  const { events, actions, scope } = worker();
+  let task;
+  events.activate({ waitUntil: promise => { task = promise; } });
+  await task;
+  assert.deepEqual(actions, [
+    ['delete', 'weather-pulse:' + scope + ':v8'],
+    ['unregister', 'weather-alerts'],
+    ['delete', 'pulse-settings'],
+    ['claim']
+  ]);
 });
 
-test('tab fallback respects permission, the hourly limit and disabling during a fetch', async () => {
-  const events = {};
-  const permission = { permission: 'denied' };
-  let saved = { latitude: 52.52, longitude: 13.41, checked: Date.now() };
-  let requests = 0;
-  runInNewContext(readFileSync(new URL('../sw.js', import.meta.url), 'utf8'), {
-    Response, URLSearchParams, Notification: permission,
-    self: {
-      addEventListener: (type, cb) => { events[type] = cb; },
-      registration: { showNotification: () => assert.fail('Unexpected alert') }
-    },
-    caches: { open: () => ({
-      match: () => saved && Response.json(saved),
-      put: () => assert.fail('Unexpected subscription write')
-    }) },
-    fetch: () => {
-      requests++;
-      saved = null;
-      return Response.json({ hourly: {
-        time: ['2026-03-02T09:00'], precipitation_probability: [90], wind_speed_10m: [50]
-      } });
-    }
+test('worker does not handle background weather events or intercept cross-origin requests', () => {
+  const { events } = worker();
+  for (const event of ['message', 'periodicsync', 'sync', 'push']) assert.equal(events[event], undefined);
+  events.fetch({
+    request: { method: 'GET', url: 'https://api.example.test/forecast' },
+    respondWith: () => assert.fail('Cross-origin request intercepted')
   });
-  async function check() {
-    let task;
-    events.message({ data: 'weather-alerts', waitUntil: promise => { task = promise; } });
-    await task;
-  }
-  await check();
-  permission.permission = 'granted';
-  await check();
-  assert.equal(requests, 0);
-  saved.checked = 0;
-  await check();
-  await check();
-  assert.equal(requests, 1);
 });

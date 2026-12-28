@@ -1,5 +1,5 @@
 const CACHE_PREFIX = 'weather-pulse:' + (self.registration.scope || '') + ':';
-const CACHE_NAME = CACHE_PREFIX + 'v7';
+const CACHE_NAME = CACHE_PREFIX + 'v8';
 const ASSETS = [
   './', './index.html', './styles.css', './script.js', './manifest.json',
   './icon.svg', './icon-192.png', './icon-512.png', './landscape.svg',

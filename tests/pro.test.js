@@ -31,6 +31,9 @@ test('precipitation uses model 15-minute data only when available and falls back
 test('planner chooses complete non-overlapping future periods and treats storms as unfavorable',()=>{
  const w=fixture();w.hourly.weather_code[8]=95;
  const windows=planWindows(w,'2026-12-28','walk',2);
+ const restricted=planWindows(w,'2026-12-28','walk',1,{from:'09:00',to:'12:00',maxRain:100,daylightOnly:true});
+ assert.ok(restricted.every(x=>x.start.slice(11,16)>='09:00'&&x.end.slice(11,16)<='12:00'&&x.daylight));
+ assert.deepEqual(planWindows(w,'2026-12-28','walk',1,{from:'12:00',to:'09:00'}),[]);
  assert.equal(windows.length,3);assert.ok(windows.every(x=>x.start>='2026-12-28T08:00'&&!x.storm&&x.daylight));
  assert.ok(windows.every((x,i)=>windows.every((y,j)=>i===j||x.end<=y.start||x.start>=y.end)));
  w.hourly.precipitation_probability.fill(null);assert.deepEqual(planWindows(w,'2026-12-28','walk',1),[]);

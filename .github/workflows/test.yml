@@ -1,0 +1,26 @@
+name: WeatherPulse verification
+on:
+  push:
+  pull_request:
+permissions:
+  contents: read
+jobs:
+  verify:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: npm test && npm run check
+      - run: pip install playwright
+      - run: python -m playwright install --with-deps chromium
+      - run: |
+          python -m http.server 5173 --bind 127.0.0.1 &
+          server=$!
+          trap 'kill "$server" || true' EXIT
+          python tests/intelligence_browser.py
+          WEATHER_TEST_URL=http://127.0.0.1:5173/ python tests/history_browser.py
